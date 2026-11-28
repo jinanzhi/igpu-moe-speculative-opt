@@ -1,0 +1,18 @@
+{
+  "code": {
+    "label": "Coding (Low Entropy)",
+    "temperature": 0.2,
+    "messages": [
+      { "role": "system", "content": "You are a senior systems engineer. Provide clean, runnable code and brief complexity notes." },
+      { "role": "user", "content": "Implement an AsyncLRUCache<K, V> in TypeScript with TTL expiration and singleflight deduplication in O(1) get/set." }
+    ]
+  },
+  "story": {
+    "label": "Literary Story (High Entropy)",
+    "temperature": 0.75,
+    "messages": [
+      { "role": "system", "content": "You are a literary fiction writer focused on sensory detail and atmosphere." },
+      { "role": "user", "content": "Write a 300-word scene: two old friends reunite unexpectedly under the awning of a closing secondhand bookstore during a late-autumn downpour." }
+    ]
+  }
+}

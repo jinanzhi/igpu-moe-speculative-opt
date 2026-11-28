@@ -1,0 +1,9 @@
+*.gguf
+*.safetensors
+*.bin
+build/
+bench_mtp_results/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
