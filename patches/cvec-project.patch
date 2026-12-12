@@ -1,0 +1,186 @@
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2985,6 +2985,16 @@
+         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
+     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
+     add_opt(common_arg(
++        {"--cvec-mode"}, "add|project",
++        "control vector operation: add (default), or project (one vector, strength 0..1)",
++        [](common_params & params, const std::string & value) {
++            if (value != "add" && value != "project") {
++                throw std::invalid_argument("expected add or project");
++            }
++            params.control_vector_project = value == "project";
++        }
++    ));
++    add_opt(common_arg(
+         {"--control-vector"}, "FNAME",
+         "add a control vector\nnote: use comma-separated values to add multiple control vectors",
+         [](common_params & params, const std::string & value) {
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1466,18 +1466,59 @@
+         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
+         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
+ 
+-        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
++        auto sources = params.control_vectors;
++        const float alpha = sources.front().strength;
++        if (params.control_vector_project) {
++            if (sources.size() != 1 || !(alpha >= 0.0f && alpha <= 1.0f)) {
++                throw std::invalid_argument("project mode requires one vector with strength in [0,1]");
++            }
++            sources.front().strength = 1.0f;
++        }
++        auto cvec = common_control_vector_load(sources, llama_model_n_layer(model));
+         if (cvec.n_embd == -1) {
+             return res;
+         }
+ 
+-        int err = llama_set_adapter_cvec(
++        int err;
++        if (params.control_vector_project) {
++            if (cvec.n_embd <= 0 || cvec.data.size() % cvec.n_embd != 0) {
++                throw std::invalid_argument("invalid projection dimensions");
++            }
++            int active = 0;
++            for (size_t off = 0; off < cvec.data.size(); off += cvec.n_embd) {
++                float * d = cvec.data.data() + off;
++                double norm2 = 0.0;
++                for (int j = 0; j < cvec.n_embd; ++j) {
++                    norm2 += double(d[j]) * d[j];
++                }
++                if (!std::isfinite(norm2)) {
++                    throw std::invalid_argument("non-finite control vector");
++                }
++                if (norm2 == 0.0) {
++                    continue;
++                }
++                const double norm = std::sqrt(norm2);
++                for (int j = 0; j < cvec.n_embd; ++j) {
++                    d[j] = float(d[j] / norm);
++                }
++                const int layer = int(off / cvec.n_embd) + 1;
++                active += layer >= params.control_vector_layer_start && layer <= params.control_vector_layer_end;
++            }
++            if (!active) {
++                throw std::invalid_argument("no active projection layers");
++            }
++            COM_INF("cvec: project alpha=%.3f directions=%d\n", alpha, active);
++            err = llama_set_projected_cvec(lctx, cvec.data.data(), cvec.data.size(), cvec.n_embd,
++                    params.control_vector_layer_start, params.control_vector_layer_end, alpha);
++        } else {
++            err = llama_set_adapter_cvec(
+                 lctx,
+                 cvec.data.data(),
+                 cvec.data.size(),
+                 cvec.n_embd,
+                 params.control_vector_layer_start,
+                 params.control_vector_layer_end);
++        }
+         if (err) {
+             return res;
+         }
+--- a/common/common.h
++++ b/common/common.h
+@@ -561,6 +561,7 @@
+     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
+ 
+     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
++    bool control_vector_project = false;
+     int32_t control_vector_layer_start = -1; // layer range for control vector
+     int32_t control_vector_layer_end   = -1; // layer range for control vector
+     bool    offline                    = false;
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -764,6 +764,11 @@
+     // n_embd should be the size of a single layer's control, and data should point
+     // to an n_embd x n_layers buffer starting from layer 1.
+     // il_start and il_end are the layer range the vector should apply to (both inclusive)
++    // Unit directions per layer. A coefficient of one removes the entire projection.
++    LLAMA_API int32_t llama_set_projected_cvec(
++        struct llama_context * ctx, const float * data, size_t len,
++        int32_t n_embd, int32_t il_start, int32_t il_end, float alpha);
++
+     // See llama_control_vector_load in common to load a control vector.
+     LLAMA_API int32_t llama_set_adapter_cvec(
+             struct llama_context * ctx,
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -24,7 +24,19 @@
+ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+     ggml_tensor * layer_dir = tensor_for(il);
+     if (layer_dir != nullptr) {
+-        cur = ggml_add(ctx, cur, layer_dir);
++        if (project_alpha < 0.0f) {
++            return ggml_add(ctx, cur, layer_dir);
++        }
++        if (project_alpha == 0.0f) {
++            return cur;
++        }
++        // Unit direction along ne[0]. Keep tokens and hyper-connection streams independent.
++        ggml_tensor * dot = ggml_sum_rows(ctx, ggml_mul(ctx, cur, layer_dir));
++        if (project_alpha != 1.0f) {
++            dot = ggml_scale(ctx, dot, project_alpha);
++        }
++        ggml_tensor * proj = ggml_mul(ctx, ggml_repeat(ctx, layer_dir, cur), dot);
++        cur = ggml_sub(ctx, cur, proj);
+     }
+ 
+     return cur;
+--- a/src/llama-adapter.h
++++ b/src/llama-adapter.h
+@@ -15,6 +15,7 @@
+ //
+ 
+ struct llama_adapter_cvec {
++    float project_alpha = -1.0f; // negative means the original additive operation
+     ggml_tensor * tensor_for(int il) const;
+ 
+     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1809,10 +1809,14 @@
+                  size_t   len,
+                 int32_t   n_embd,
+                 int32_t   il_start,
+-                int32_t   il_end) {
++                int32_t   il_end,
++                float     project_alpha) {
+     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+ 
+     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
++    if (res) {
++        cvec->project_alpha = project_alpha;
++    }
+ 
+     sched_need_reserve = true;
+ 
+@@ -4908,6 +4912,15 @@
+     return 0;
+ }
+ 
++int32_t llama_set_projected_cvec(
++        struct llama_context * ctx, const float * data, size_t len,
++        int32_t n_embd, int32_t il_start, int32_t il_end, float alpha) {
++    if (!(alpha >= 0.0f && alpha <= 1.0f)) {
++        return -1;
++    }
++    return ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end, alpha) ? 0 : -1;
++}
++
+ int32_t llama_set_adapter_cvec(
+         llama_context * ctx,
+           const float * data,
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -149,7 +149,8 @@
+                  size_t   len,
+                 int32_t   n_embd,
+                 int32_t   il_start,
+-                int32_t   il_end);
++                int32_t   il_end,
++                float     project_alpha = -1.0f);
+ 
+     // process a single ubatch with a specific graph type
+     // if memory_context is provided, it will be applied first to the context's memory
