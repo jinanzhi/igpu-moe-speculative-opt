@@ -4,6 +4,8 @@
 
 本项目针对无独立显卡的消费级统一内存平台（实测环境：**Intel Core Ultra 5 225H · Intel Arc 130T 核显 · 32 GB LPDDR5X-8400 · Vulkan**）运行 26B–35B 级稀疏混合专家（MoE）大语言模型的内存带宽瓶颈，开展从 Roofline 理论建模到 `llama.cpp` 源码级改良的全链路实证研究，并提供跨平台可复用的补丁与自动化测速脚本。
 
+**熟练度系统用户**　[新版 Vulkan 引擎编译与验收](patches/STUDIO.md) · [工作台安装指南](https://github.com/jinanzhi/proficiency-studio/blob/main/docs/setup.zh-CN.md)。以下实验使用各自的固定版本，编译工作台只需上面的通用补丁。
+
 
 ## Vulkan 正交投影
 

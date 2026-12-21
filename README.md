@@ -4,6 +4,8 @@
 
 An empirical systems study and practical `llama.cpp` optimization toolkit for accelerating 26B–35B sparse Mixture-of-Experts (MoE) LLMs on bandwidth-constrained unified-memory integrated GPUs (evaluated on **Intel Core Ultra 5 225H · Intel Arc 130T iGPU · 32 GB LPDDR5X-8400 · Vulkan**).
 
+**Proficiency Studio** · [Build and test the Vulkan engine](patches/STUDIO.md) · [Install Studio](https://github.com/jinanzhi/proficiency-studio/blob/main/docs/setup.md). The experiments below use separate pinned revisions. Studio needs only the combined patch.
+
 
 ## Vulkan orthogonal projection
 

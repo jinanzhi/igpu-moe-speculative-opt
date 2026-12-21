@@ -1,0 +1,646 @@
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -22,9 +22,25 @@
+ }
+ 
+ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
++    // Apply signed style deltas first so they cannot restore a removed component.
++    if (styles) {
++        cur = styles->apply_to(ctx, cur, il);
++    }
+     ggml_tensor * layer_dir = tensor_for(il);
+     if (layer_dir != nullptr) {
+-        cur = ggml_add(ctx, cur, layer_dir);
++        if (project_alpha < 0.0f) {
++            return ggml_add(ctx, cur, layer_dir);
++        }
++        if (project_alpha == 0.0f) {
++            return cur;
++        }
++        // Unit direction along ne[0]. Keep tokens and hyper-connection streams independent.
++        ggml_tensor * dot = ggml_sum_rows(ctx, ggml_mul(ctx, cur, layer_dir));
++        if (project_alpha != 1.0f) {
++            dot = ggml_scale(ctx, dot, project_alpha);
++        }
++        ggml_tensor * proj = ggml_mul(ctx, ggml_repeat(ctx, layer_dir, cur), dot);
++        cur = ggml_sub(ctx, cur, proj);
+     }
+ 
+     return cur;
+diff --git a/src/llama-adapter.h b/src/llama-adapter.h
+--- a/src/llama-adapter.h
++++ b/src/llama-adapter.h
+@@ -4,6 +4,7 @@
+ 
+ #include "ggml-cpp.h"
+ 
++#include <memory>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -15,6 +16,8 @@
+ //
+ 
+ struct llama_adapter_cvec {
++    std::unique_ptr<llama_adapter_cvec> styles;
++    float project_alpha = -1.0f; // negative means the original additive operation
+     ggml_tensor * tensor_for(int il) const;
+ 
+     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2109,10 +2109,22 @@
+                  size_t   len,
+                 int32_t   n_embd,
+                 int32_t   il_start,
+-                int32_t   il_end) {
++                int32_t   il_end,
++                float     project_alpha, const float * styles, size_t style_len) {
+     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+ 
++    std::unique_ptr<llama_adapter_cvec> extra;
++    if (styles != nullptr) {
++        extra = std::make_unique<llama_adapter_cvec>();
++        if (!extra->apply(model, styles, style_len, n_embd, 1, model.hparams.n_layer() - 1)) {
++            return false;
++        }
++    }
+     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
++    if (res) {
++        cvec->styles = std::move(extra);
++        cvec->project_alpha = project_alpha;
++    }
+ 
+     sched_need_reserve = true;
+ 
+@@ -5323,6 +5335,25 @@
+     return 0;
+ }
+ 
++int32_t llama_set_projected_cvec_styles(
++        struct llama_context * ctx, const float * data, size_t len,
++        int32_t n_embd, int32_t il_start, int32_t il_end, float alpha,
++        const float * styles, size_t style_len) {
++    if (!data || !len || !styles || !style_len || n_embd <= 0 || style_len % n_embd || !(alpha >= 0 && alpha <= 1)) {
++        return -1;
++    }
++    return ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end, alpha, styles, style_len) ? 0 : -1;
++}
++
++int32_t llama_set_projected_cvec(
++        struct llama_context * ctx, const float * data, size_t len,
++        int32_t n_embd, int32_t il_start, int32_t il_end, float alpha) {
++    if (!(alpha >= 0.0f && alpha <= 1.0f)) {
++        return -1;
++    }
++    return ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end, alpha) ? 0 : -1;
++}
++
+ int32_t llama_set_adapter_cvec(
+         llama_context * ctx,
+           const float * data,
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -152,7 +152,9 @@
+                  size_t   len,
+                 int32_t   n_embd,
+                 int32_t   il_start,
+-                int32_t   il_end);
++                int32_t   il_end,
++                float     project_alpha = -1.0f,
++            const float * styles = nullptr, size_t style_len = 0);
+ 
+     // process a single ubatch with a specific graph type
+     // if memory_context is provided, it will be applied first to the context's memory
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3042,6 +3042,17 @@
+         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
+     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
+     add_opt(common_arg(
++        {"--cvec-mode"}, "add|project|project-style",
++        "project-style: first vector is projection (0..1), remaining vectors are signed styles",
++        [](common_params & params, const std::string & value) {
++            if (value != "add" && value != "project" && value != "project-style") {
++                throw std::invalid_argument("expected add, project or project-style");
++            }
++            params.control_vector_styles = value == "project-style";
++            params.control_vector_project = value != "add";
++        }
++    ));
++    add_opt(common_arg(
+         {"--control-vector"}, "FNAME",
+         "add a control vector\nnote: use comma-separated values to add multiple control vectors",
+         [](common_params & params, const std::string & value) {
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1924,22 +1924,84 @@
+         params.ctx_shift = false;
+     }
+ 
++    if (params.control_vector_styles && params.control_vectors.size() < 2) {
++        throw std::invalid_argument("project-style requires projection first and at least one style");
++    }
+     if (!params.control_vectors.empty()) {
+         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
+         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
+ 
+-        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
++        auto sources = params.control_vectors;
++        std::vector<common_control_vector_load_info> styles;
++        if (params.control_vector_styles) {
++            styles.assign(sources.begin() + 1, sources.end());
++            sources.resize(1);
++        }
++        const float alpha = sources.front().strength;
++        if (params.control_vector_project) {
++            if (sources.size() != 1 || !(alpha >= 0.0f && alpha <= 1.0f)) {
++                throw std::invalid_argument("project mode requires one vector with strength in [0,1]");
++            }
++            sources.front().strength = 1.0f;
++        }
++        auto cvec = common_control_vector_load(sources, llama_model_n_layer(model));
+         if (cvec.n_embd == -1) {
+             return res;
+         }
+ 
+-        int err = llama_set_adapter_cvec(
++        int err;
++        if (params.control_vector_project) {
++            if (cvec.n_embd <= 0 || cvec.data.size() % cvec.n_embd != 0) {
++                throw std::invalid_argument("invalid projection dimensions");
++            }
++            int active = 0;
++            for (size_t off = 0; off < cvec.data.size(); off += cvec.n_embd) {
++                float * d = cvec.data.data() + off;
++                double norm2 = 0.0;
++                for (int j = 0; j < cvec.n_embd; ++j) {
++                    norm2 += double(d[j]) * d[j];
++                }
++                if (!std::isfinite(norm2)) {
++                    throw std::invalid_argument("non-finite control vector");
++                }
++                if (norm2 == 0.0) {
++                    continue;
++                }
++                const double norm = std::sqrt(norm2);
++                for (int j = 0; j < cvec.n_embd; ++j) {
++                    d[j] = float(d[j] / norm);
++                }
++                const int layer = int(off / cvec.n_embd) + 1;
++                active += layer >= params.control_vector_layer_start && layer <= params.control_vector_layer_end;
++            }
++            if (!active) {
++                throw std::invalid_argument("no active projection layers");
++            }
++            COM_INF("cvec: project alpha=%.3f directions=%d\n", alpha, active);
++            if (!styles.empty()) {
++                auto mix = common_control_vector_load(styles, llama_model_n_layer(model));
++                if (mix.n_embd != cvec.n_embd || mix.data.empty()) {
++                    throw std::invalid_argument("invalid project-style dimensions");
++                }
++                for (float v : mix.data) {
++                    if (!std::isfinite(v)) throw std::invalid_argument("nonfinite style vector");
++                }
++                COM_INF("cvec: project-style styles=%zu before projection\n", styles.size());
++                err = llama_set_projected_cvec_styles(lctx, cvec.data.data(), cvec.data.size(), cvec.n_embd,
++                        params.control_vector_layer_start, params.control_vector_layer_end, alpha, mix.data.data(), mix.data.size());
++            } else {
++                err = llama_set_projected_cvec(lctx, cvec.data.data(), cvec.data.size(), cvec.n_embd,
++                        params.control_vector_layer_start, params.control_vector_layer_end, alpha);
++            }
++        } else {
++            err = llama_set_adapter_cvec(
+                 lctx,
+                 cvec.data.data(),
+                 cvec.data.size(),
+                 cvec.n_embd,
+                 params.control_vector_layer_start,
+                 params.control_vector_layer_end);
++        }
+         if (err) {
+             return res;
+         }
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -570,6 +570,8 @@
+     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
+ 
+     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
++    bool control_vector_project = false;
++    bool control_vector_styles = false;
+     int32_t control_vector_layer_start = -1; // layer range for control vector
+     int32_t control_vector_layer_end   = -1; // layer range for control vector
+     bool    offline                    = false;
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -695,6 +695,38 @@
+     return id;
+ }
+ 
++
++static bool soft_accept_draft_token(
++    const llama_token_data_array * cur_p,
++    const llama_vocab * vocab,
++    llama_token draft_id) {
++    static const float gamma = []() {
++        const char * v = std::getenv("LLAMA_SPEC_SOFT_GAMMA");
++        return v ? std::strtof(v, nullptr) : 0.0f;
++    }();
++    if (gamma <= 0.0f || !cur_p || cur_p->size == 0) return false;
++    if (vocab && llama_vocab_is_eog(vocab, draft_id)) return false;
++
++    static const float pmax_cap = []() {
++        const char * v = std::getenv("LLAMA_SPEC_SOFT_PMAX");
++        return v ? std::strtof(v, nullptr) : 0.75f;
++    }();
++    static const float min_p_floor = []() {
++        const char * v = std::getenv("LLAMA_SPEC_SOFT_MINP");
++        return v ? std::strtof(v, nullptr) : 0.05f;
++    }();
++
++    float p_max = 0.0f;
++    float p_draft = 0.0f;
++    for (size_t k = 0; k < cur_p->size; ++k) {
++        const float pk = cur_p->data[k].p;
++        if (pk > p_max) p_max = pk;
++        if (cur_p->data[k].id == draft_id) p_draft = pk;
++    }
++    if (p_max <= 0.0f || p_max > pmax_cap) return false;
++    return p_draft >= p_max * gamma && p_draft >= min_p_floor;
++}
++
+ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+ 
+@@ -705,7 +737,13 @@
+ 
+     size_t i = 0;
+     for (; i < draft.size(); i++) {
+-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
++        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
++        if (draft[i] != id) {
++            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
++            if (soft_accept_draft_token(cur_p, vocab, draft[i])) {
++                id = draft[i];
++            }
++        }
+ 
+         common_sampler_accept(gsmpl, id, true);
+ 
+@@ -800,7 +838,8 @@
+             }
+         }
+ 
+-        if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
++        const llama_vocab * vocab_r = llama_model_get_vocab(llama_get_model(ctx));
++        if ((q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) || (!masked && soft_accept_draft_token(cur_p, vocab_r, draft[i]))) {
+             common_sampler_accept(gsmpl, draft[i], true);
+             result.push_back(draft[i]);
+             continue;
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -28,6 +28,33 @@
+ //
+ // mtmd_model_loader
+ //
++
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <filesystem>
++
++// CPU projector weights stay file-backed. The model owns the view for the
++// entire lifetime of the ggml buffer, including cancelled loads.
++static std::shared_ptr<void> studio_map_projector(const std::string & path, size_t & length) {
++    const auto wide = std::filesystem::u8path(path);
++    HANDLE file = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
++                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (file == INVALID_HANDLE_VALUE) return {};
++    LARGE_INTEGER size{};
++    HANDLE map = GetFileSizeEx(file, &size) && size.QuadPart > 0
++        ? CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
++    CloseHandle(file);
++    if (!map) return {};
++    void * ptr = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
++    CloseHandle(map);
++    if (!ptr) return {};
++    length = static_cast<size_t>(size.QuadPart);
++    return std::shared_ptr<void>(ptr, [](void * p) { UnmapViewOfFile(p); });
++}
++#endif
+ 
+ struct mtmd_model_loader {
+     ggml_context_ptr ctx_meta;
+@@ -4738,6 +4765,36 @@
+                 total_data_size += ggml_nbytes(t);
+             }
+ 
++#if defined(_WIN32)
++            const char * lazy = std::getenv("PS_VISION_MMAP");
++            if (!no_alloc && lazy && std::strcmp(lazy, "1") == 0 &&
++                buft == ggml_backend_cpu_buffer_type() && model.modality == MTMD_MODALITY_VISION) {
++                size_t length = 0;
++                auto view = studio_map_projector(fname, length);
++                if (view) {
++                    for (auto * t : tensors_to_load) {
++                        const size_t off = tensor_offset.at(t->name);
++                        if (off > length || ggml_nbytes(t) > length - off)
++                            throw std::runtime_error("invalid mapped projector tensor range");
++                    }
++                    model.studio_view = view;
++                    model.buf.reset(ggml_backend_cpu_buffer_from_ptr(view.get(), length));
++                    if (!model.buf) throw std::runtime_error("projector buffer allocation failed");
++                    ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                    for (auto * t : tensors_to_load) {
++                        auto * addr = static_cast<uint8_t *>(view.get()) + tensor_offset.at(t->name);
++                        ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
++                        if (!cur || ggml_backend_tensor_alloc(model.buf.get(), cur, addr) != GGML_STATUS_SUCCESS)
++                            throw std::runtime_error("projector tensor mapping failed");
++                    }
++                    if (progress_callback && !progress_callback(1.0f, progress_callback_user_data))
++                        throw std::runtime_error("projector load cancelled");
++                    LOG_INF("PS_VISION_MMAP mapped %zu bytes, %zu tensors\n", length, tensors_to_load.size());
++                    return;
++                }
++                LOG_INF("PS_VISION_MMAP unavailable, using normal CPU loader\n");
++            }
++#endif
+             // alloc memory and offload data
+             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -4,6 +4,7 @@
+ #include "ggml-backend.h"
+ #include "mtmd-impl.h"
+ 
++#include <memory>
+ #include <algorithm>
+ #include <array>
+ #include <map>
+@@ -1283,6 +1284,7 @@
+     bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
+ 
+     // weights
++    std::shared_ptr<void> studio_view;
+     ggml_context_ptr        ctx_data;
+     ggml_backend_buffer_ptr buf;
+     std::map<ggml_backend_dev_t, size_t> mem_weights;
+diff --git a/include/llama.h b/include/llama.h
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -775,6 +775,16 @@
+     // n_embd should be the size of a single layer's control, and data should point
+     // to an n_embd x n_layers buffer starting from layer 1.
+     // il_start and il_end are the layer range the vector should apply to (both inclusive)
++    // Unit directions per layer. A coefficient of one removes the entire projection.
++    LLAMA_API int32_t llama_set_projected_cvec_styles(
++        struct llama_context * ctx, const float * data, size_t len,
++        int32_t n_embd, int32_t il_start, int32_t il_end, float alpha,
++        const float * styles, size_t style_len);
++
++    LLAMA_API int32_t llama_set_projected_cvec(
++        struct llama_context * ctx, const float * data, size_t len,
++        int32_t n_embd, int32_t il_start, int32_t il_end, float alpha);
++
+     // See llama_control_vector_load in common to load a control vector.
+     LLAMA_API int32_t llama_set_adapter_cvec(
+             struct llama_context * ctx,
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3685,6 +3685,128 @@
+                 } break;
+             case SERVER_TASK_TYPE_SET_LORA:
+                 {
++                    if (!task.hot_vectors.empty()) {
++                        try {
++                            if (prompt_cache) throw std::runtime_error("requires cache-ram 0");
++                            for (auto & sl : slots) if (sl.is_processing()) throw std::runtime_error("slot busy");
++                            const auto cfg = json::parse(task.hot_vectors);
++                            auto params = params_base;
++                            params.control_vectors.clear();
++                            const std::string mode = cfg.at("mode");
++                            if (mode!="add" && mode!="project" && mode!="project-style") throw std::runtime_error("invalid mode");
++                            params.control_vector_project = mode!="add";
++                            params.control_vector_styles = mode=="project-style";
++                            params.control_vector_layer_start = cfg.at("start").get<int>();
++                            params.control_vector_layer_end = cfg.at("end").get<int>();
++                            for (const auto & item : cfg.at("vectors")) {
++                                const std::string path = item.at("file");
++                                const float weight = item.at("scale").get<float>();
++                                if (!std::isfinite(weight) || path.size()<6 || path.substr(path.size()-5)!=".gguf")
++                                    throw std::runtime_error("invalid vector");
++                                params.control_vectors.push_back({weight,path});
++                            }
++                            auto * model = model_tgt;
++                            auto * lctx = ctx_tgt;
++                            llama_synchronize(lctx);
++                            if (params.control_vectors.empty() && llama_set_adapter_cvec(lctx,nullptr,0,llama_model_n_embd(model),1,llama_model_n_layer(model)))
++                                throw std::runtime_error("clear failed");
++                            if (params.control_vector_styles && params.control_vectors.size() < 2) {
++                                throw std::invalid_argument("project-style requires projection first and at least one style");
++                            }
++                            if (!params.control_vectors.empty()) {
++                                if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
++                                if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
++
++                                auto sources = params.control_vectors;
++                                std::vector<common_control_vector_load_info> styles;
++                                if (params.control_vector_styles) {
++                                    styles.assign(sources.begin() + 1, sources.end());
++                                    sources.resize(1);
++                                }
++                                const float alpha = sources.front().strength;
++                                if (params.control_vector_project) {
++                                    if (sources.size() != 1 || !(alpha >= 0.0f && alpha <= 1.0f)) {
++                                        throw std::invalid_argument("project mode requires one vector with strength in [0,1]");
++                                    }
++                                    sources.front().strength = 1.0f;
++                                }
++                                auto cvec = common_control_vector_load(sources, llama_model_n_layer(model));
++                                if (cvec.n_embd == -1) {
++                                    throw std::runtime_error("invalid control vector");
++                                }
++
++                                int err;
++                                if (params.control_vector_project) {
++                                    if (cvec.n_embd <= 0 || cvec.data.size() % cvec.n_embd != 0) {
++                                        throw std::invalid_argument("invalid projection dimensions");
++                                    }
++                                    int active = 0;
++                                    for (size_t off = 0; off < cvec.data.size(); off += cvec.n_embd) {
++                                        float * d = cvec.data.data() + off;
++                                        double norm2 = 0.0;
++                                        for (int j = 0; j < cvec.n_embd; ++j) {
++                                            norm2 += double(d[j]) * d[j];
++                                        }
++                                        if (!std::isfinite(norm2)) {
++                                            throw std::invalid_argument("non-finite control vector");
++                                        }
++                                        if (norm2 == 0.0) {
++                                            continue;
++                                        }
++                                        const double norm = std::sqrt(norm2);
++                                        for (int j = 0; j < cvec.n_embd; ++j) {
++                                            d[j] = float(d[j] / norm);
++                                        }
++                                        const int layer = int(off / cvec.n_embd) + 1;
++                                        active += layer >= params.control_vector_layer_start && layer <= params.control_vector_layer_end;
++                                    }
++                                    if (!active) {
++                                        throw std::invalid_argument("no active projection layers");
++                                    }
++                                    SRV_INF("cvec: project alpha=%.3f directions=%d\n", alpha, active);
++                                    if (!styles.empty()) {
++                                        auto mix = common_control_vector_load(styles, llama_model_n_layer(model));
++                                        if (mix.n_embd != cvec.n_embd || mix.data.empty()) {
++                                            throw std::invalid_argument("invalid project-style dimensions");
++                                        }
++                                        for (float v : mix.data) {
++                                            if (!std::isfinite(v)) throw std::invalid_argument("nonfinite style vector");
++                                        }
++                                        SRV_INF("cvec: project-style styles=%zu before projection\n", styles.size());
++                                        err = llama_set_projected_cvec_styles(lctx, cvec.data.data(), cvec.data.size(), cvec.n_embd,
++                                                params.control_vector_layer_start, params.control_vector_layer_end, alpha, mix.data.data(), mix.data.size());
++                                    } else {
++                                        err = llama_set_projected_cvec(lctx, cvec.data.data(), cvec.data.size(), cvec.n_embd,
++                                                params.control_vector_layer_start, params.control_vector_layer_end, alpha);
++                                    }
++                                } else {
++                                    err = llama_set_adapter_cvec(
++                                        lctx,
++                                        cvec.data.data(),
++                                        cvec.data.size(),
++                                        cvec.n_embd,
++                                        params.control_vector_layer_start,
++                                        params.control_vector_layer_end);
++                                }
++                                if (err) {
++                                    throw std::runtime_error("invalid control vector");
++                                }
++                            }
++
++                            for (auto & sl : slots) sl.prompt_clear();
++                            params_base.control_vectors.swap(params.control_vectors);
++                            params_base.control_vector_project=params.control_vector_project;
++                            params_base.control_vector_styles=params.control_vector_styles;
++                            params_base.control_vector_layer_start=params.control_vector_layer_start;
++                            params_base.control_vector_layer_end=params.control_vector_layer_end;
++                            auto ack=std::make_unique<server_task_result_apply_lora>();
++                            ack->id=task.id;
++                            queue_results.send(std::move(ack));
++                        } catch (const std::exception & e) {
++                            send_error(task,e.what(),ERROR_TYPE_INVALID_REQUEST);
++                        }
++                        break;
++                    }
+                     auto new_loras = construct_lora_list(task.set_lora);
+                     // logging
+                     for (size_t i = 0; i < new_loras.size(); ++i) {
+@@ -4827,6 +4949,9 @@
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
++                        // Preserve one early reusable block before the mutable catalog and conversation.
++                        if (do_checkpoint && slot.prompt.n_tokens()==1024 && slot.task->n_tokens()>1280 &&
++                                slot.prompt.checkpoints.empty() && std::getenv("PS_KV_PREFIX")) break;
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+@@ -4865,7 +4990,8 @@
+ 
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+ 
+-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
++                    const bool is_user_start = spans.is_user_start(n_tokens_start) ||
++                        (n_tokens_start==1024 && slot.prompt.checkpoints.empty() && std::getenv("PS_KV_PREFIX"));
+                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+ 
+                     // entire prompt has been processed
+@@ -7094,6 +7220,40 @@
+         return res;
+     };
+ 
++    this->post_hot_vectors = [this](const server_http_req & req) {
++        auto res = create_response();
++        const json body = json::parse(req.body);
++        const char * key = std::getenv("PS_CVEC_SESSION");
++        if (!key || !*key || !body.is_object() || body.value("key", std::string()) != key) {
++            res->error(format_error_response("vector session unavailable", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++
++        auto & rd = res->rd;
++        {
++            server_task task(SERVER_TASK_TYPE_SET_LORA);
++            task.id = rd.get_new_id();
++            task.hot_vectors = body.at("config").dump();
++            rd.post_task(std::move(task));
++        }
++
++        // get the result
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            // connection was closed
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++
++        GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
++        res->ok(result->to_json());
++        return res;
++    };
+     this->post_lora_adapters = [this](const server_http_req & req) {
+         auto res = create_response();
+         const json body = json::parse(req.body);
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -143,6 +143,7 @@
+     server_http_context::handler_t post_speech_oai;
+     server_http_context::handler_t post_systemone;
+     server_http_context::handler_t get_lora_adapters;
++    server_http_context::handler_t post_hot_vectors;
+     server_http_context::handler_t post_lora_adapters;
+ 
+     // to be used in router mode
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -251,6 +251,7 @@
+     decision decision;
+ 
+     // used by SERVER_TASK_TYPE_SET_LORA
++    std::string hot_vectors;
+     std::map<int, float> set_lora; // mapping adapter ID -> scale
+ 
+     // used by SERVER_TASK_TYPE_TTS
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -239,6 +239,7 @@
+     ctx_http.post("/v1/messages/count_tokens",         ex_wrapper(routes.post_anthropic_count_tokens)); // anthropic token counting
+     // LoRA adapters hotswap
+     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
++    ctx_http.post("/control-vectors", ex_wrapper(routes.post_hot_vectors));
+     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
+     // Save & load slots
+     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));

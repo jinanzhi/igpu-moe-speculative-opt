@@ -1,10 +1,12 @@
 # Applying the patches
 
+For Proficiency Studio, use the [combined patch and verification guide](STUDIO.md). The steps below cover the historical experiment.
+
 Use the pinned checkout in the [build guide](../README.md). The commands assume the repository root as the working directory.
 
 - `soft-accept.patch` updates `common/sampling.cpp`. Set `LLAMA_SPEC_SOFT_GAMMA` to 0 to disable soft acceptance.
 - `cvec-project.patch` adds per-layer projection. In `--cvec-mode project` pass exactly one control vector. Alpha must be in [0, 1]. The loader normalizes each nonzero direction and applies the strength once. The operation is `x - alpha * dot(x, d) * d` for unit d. Default `add` retains signed scaling.
-- `dspark-vulkan-optional.patch` is a separate DSpark-only CPU top-k fallback for Intel alignment issues. First try `--no-spec-draft-backend-sampling` with `-ngld 99`. The optional patch passed `git apply --check` on the pinned source and is excluded from the projection build. Earlier broad regex replacements could corrupt conditional sampler calls.
+- For a CPU draft sampling fallback, use upstream `--no-spec-draft-backend-sampling`. The old forced fallback has been retired.
 
 ## Using a projected vector
 
