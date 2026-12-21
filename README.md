@@ -4,7 +4,7 @@
 
 An empirical systems study and practical `llama.cpp` optimization toolkit for accelerating 26B–35B sparse Mixture-of-Experts (MoE) LLMs on bandwidth-constrained unified-memory integrated GPUs (evaluated on **Intel Core Ultra 5 225H · Intel Arc 130T iGPU · 32 GB LPDDR5X-8400 · Vulkan**).
 
-**Proficiency Studio** · [Build and test the Vulkan engine](patches/STUDIO.md) · [Install Studio](https://github.com/jinanzhi/proficiency-studio/blob/main/docs/setup.md). The experiments below use separate pinned revisions. Studio needs only the combined patch.
+[Proficiency Studio](https://github.com/jinanzhi/proficiency-studio) uses one Vulkan build for Arc and other GPUs. Apply [studio.patch](patches/STUDIO.md) to [ca717f3](https://github.com/ggml-org/llama.cpp/commit/ca717f3052fc52acb9c0849df901ced6dab34150). For the older speculative decoding experiments, start separately from [56354d9](https://github.com/ggml-org/llama.cpp/commit/56354d960f6da37d0de1d52f3cc5254b24298423). [Reproduction notes](docs/v0.1.0.md)
 
 
 ## Vulkan orthogonal projection
@@ -17,9 +17,9 @@ Maximum absolute error was below 9e-8 on Intel Arc 130T for a 2048-wide tensor w
 
 ## Key Contributions
 
-1. **Entropy-Adaptive Soft-Accept Speculative Verification (`patches/soft-accept.patch` — Deployed)**:
+1. **Probability-based soft acceptance** ([soft-accept.patch](patches/soft-accept.patch))
    - Zero extra GPU operator overhead (~35 lines in `common/sampling.cpp`, disabled by default unless env vars are set).
-   - Enforces **strict lossless verification** in low-entropy regions ($p_{\max} > 0.75$, e.g., code syntax and numbers), while relaxing rejection in high-entropy literary prose when $p_{\text{main}}(x_i) \ge \max(\gamma \cdot p_{\max}, p_{\text{floor}})$.
+   - When enabled, the verifier can accept a different token based on its probability relative to the most likely token. This can change the output.
    - Achieves **+21.8%** speedup on `G4-MeroMero-26B-A4B` literary writing (`15.10 -> 18.39 tok/s`, coding `20.12 tok/s`) and **+22.6%** on `Qwen3.6-35B-A3B` (`MTP=2` coding `14.71 -> 18.04 tok/s`, literary `+5.2%`).
 2. **DSpark and Intel Arc Vulkan alignment**
    - Diagnosed a `ggml-vulkan.cpp:6464` crash on `Inkling-2-Mini` (`n_vocab = 200058 -> 200058 * 4 = 800232 ≡ 40 mod 64`) under `-ngld 99`.

@@ -4,7 +4,7 @@
 
 本项目针对无独立显卡的消费级统一内存平台（实测环境：**Intel Core Ultra 5 225H · Intel Arc 130T 核显 · 32 GB LPDDR5X-8400 · Vulkan**）运行 26B–35B 级稀疏混合专家（MoE）大语言模型的内存带宽瓶颈，开展从 Roofline 理论建模到 `llama.cpp` 源码级改良的全链路实证研究，并提供跨平台可复用的补丁与自动化测速脚本。
 
-**熟练度系统用户**　[新版 Vulkan 引擎编译与验收](patches/STUDIO.md) · [工作台安装指南](https://github.com/jinanzhi/proficiency-studio/blob/main/docs/setup.zh-CN.md)。以下实验使用各自的固定版本，编译工作台只需上面的通用补丁。
+[熟练度系统](https://github.com/jinanzhi/proficiency-studio) 在 Arc 和其他显卡上共用一套 Vulkan 引擎。用 [ca717f3](https://github.com/ggml-org/llama.cpp/commit/ca717f3052fc52acb9c0849df901ced6dab34150) 编译[工作台补丁](patches/STUDIO.md)。复现早期投机解码实验请另用 [56354d9](https://github.com/ggml-org/llama.cpp/commit/56354d960f6da37d0de1d52f3cc5254b24298423)，见[版本说明](docs/v0.1.0.md)。
 
 
 ## Vulkan 正交投影
@@ -17,9 +17,9 @@ Intel Arc 130T 实测 2048 维、4 通道、7 token 的最大绝对误差低于 
 
 ## 核心成果
 
-1. **方案 B：熵自适应软接受投机校验（`patches/soft-accept.patch`，已投产）**
+1. **基于候选概率的软接受** ([soft-accept.patch](patches/soft-accept.patch))
    - 仅改动 `common/sampling.cpp` 约 35 行代码，零额外 GPU 算子开销，未设环境变量时 100% 退回原版无损逻辑。
-   - **低熵区严格无损**（$p_{\max} > 0.75$，保护代码语法与逻辑）；**高熵文学区按相对概率比放行**（$p_{\text{main}}(x_i) \ge \max(\gamma \cdot p_{\max}, p_{\text{floor}})$），打破中文自然语言的草稿链式截断。
+   - 开启后，校验器根据候选词与最高概率词的概率比决定是否放行，输出可能改变。
    - 实测使 `G4-MeroMero-26B` 文学故事从 `15.10` 升至 **`18.39 tok/s`（+21.8%）**、代码突破 **`20.12 tok/s`**；使 `Qwen3.6-35B-A3B` 文学故事升至 **`16.71 tok/s`（+5.2%）**、`MTP=2` 同档位代码提速 **+22.6%**（`14.71 -> 18.04 tok/s`）。
 2. **Intel Arc Vulkan 与 DSpark 的 64 字节对齐处理**
    - 定位 `Inkling-2-Mini`（$n_{\text{vocab}} = 200058$ 非 16 倍数，导致草稿 `logits` 偏移 $800232 \equiv 40 \pmod{64}$）撞断 `ggml-vulkan.cpp:6464` 断言的根因。

@@ -1,1 +1,6 @@
 *.patch text eol=lf
+assets/** linguist-generated=true
+report/** linguist-generated=true
+patches/studio.patch linguist-detectable=true linguist-language=C++
+patches/soft-accept.patch linguist-detectable=true linguist-language=C++
+patches/cvec-project.patch linguist-detectable=true linguist-language=C++
