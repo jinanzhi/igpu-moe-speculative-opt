@@ -59,3 +59,14 @@ Exit Studio, back up `apps/llama` in the resource directory and replace it with 
 - Studio supplies a process key for `POST /control-vectors` on loopback with `--cache-ram 0`. A busy slot rejects changes. Switching vectors keeps weights loaded and invalidates prior KV. The next request prefills again.
 - `PS_KV_PREFIX=1` requests a checkpoint at token 1,024 when checkpointing is available and the prompt exceeds 1,280 tokens. `PS_VISION_MMAP=1` enables eligible CPU mappings.
 - `LLAMA_SPEC_SOFT_GAMMA` defaults to zero in the engine. Positive values change draft acceptance and may change generated text. Measure on your model.
+
+## Verify patch compatibility / 验证补丁
+
+Run from the toolkit root with Python 3.10+ and Git. The check uses a temporary index and leaves your checkout and staged changes intact. It checks patch application only.
+
+在工具集根目录运行以下命令（需要 Python 3.10+ 和 Git）。将 llama.cpp 替换为本地仓库路径。脚本使用临时索引逐组检查补丁能否应用，不会修改你的工作区和暂存区。编译与推理验证需另行执行。
+
+```sh
+git -C llama.cpp fetch --depth 1 origin ca717f3052fc52acb9c0849df901ced6dab34150 56354d960f6da37d0de1d52f3cc5254b24298423
+python check_patches.py llama.cpp
+```
